@@ -241,8 +241,10 @@ fn decode(bytes: &[u8], side: u16) -> Option<Thumbnail> {
     let mut renderer = CoverRenderer::from_texture(cover);
     let ascii_modes = [CoverMode::Disc, CoverMode::StaticGlow, CoverMode::Spin3D].map(|mode| {
         renderer.render(
-            usize::from(side) * 2,
+            // Terminal cells are roughly twice as tall as they are wide, so
+            // a square thumbnail occupies `side` columns by `side / 2` rows.
             usize::from(side),
+            usize::from(side / 2),
             mode,
             GlyphPalette::Ascii,
             0.0,
