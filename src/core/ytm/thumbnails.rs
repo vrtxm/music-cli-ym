@@ -1,4 +1,7 @@
-use crate::core::art::{AsciiFrame, square_half_blocks, thumbnail_raster};
+use crate::core::art::{
+    AsciiFrame, CoverRenderer, CoverTexture, square_half_blocks, thumbnail_raster,
+};
+use crate::core::types::{CoverMode, GlyphPalette};
 use crossbeam_channel::{Sender, bounded};
 use image::{ImageReader, RgbaImage};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,7 +20,19 @@ const RETRY_DELAY: Duration = Duration::from_secs(30);
 pub struct Thumbnail {
     pub id: u64,
     pub half_blocks: AsciiFrame,
+    pub ascii_modes: [AsciiFrame; 3],
     pub rgba: Arc<RgbaImage>,
+}
+
+impl Thumbnail {
+    pub fn ascii_for(&self, mode: CoverMode) -> &AsciiFrame {
+        let index = match mode {
+            CoverMode::Disc => 0,
+            CoverMode::StaticGlow => 1,
+            CoverMode::Spin3D => 2,
+        };
+        &self.ascii_modes[index]
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -76,6 +91,14 @@ impl State {
                 art.rgba.as_raw().capacity()
                     + art.half_blocks.cells.capacity()
                         * std::mem::size_of::<crate::core::art::AsciiCell>()
+                    + art
+                        .ascii_modes
+                        .iter()
+                        .map(|frame| {
+                            frame.cells.capacity()
+                                * std::mem::size_of::<crate::core::art::AsciiCell>()
+                        })
+                        .sum::<usize>()
                     + std::mem::size_of::<Thumbnail>()
             });
         if charge > budget {
@@ -211,9 +234,26 @@ fn decode(bytes: &[u8], side: u16) -> Option<Thumbnail> {
     let image = reader.decode().ok()?;
     let rgba = thumbnail_raster(&image, u32::from(side) * 12);
     let symbols = thumbnail_raster(&image, side.into());
+    let cover = Arc::new(CoverTexture::from_image(
+        0,
+        &image::DynamicImage::ImageRgba8(symbols.clone()),
+    ));
+    let mut renderer = CoverRenderer::from_texture(cover);
+    let ascii_modes = [CoverMode::Disc, CoverMode::StaticGlow, CoverMode::Spin3D].map(|mode| {
+        renderer.render(
+            usize::from(side) * 2,
+            usize::from(side),
+            mode,
+            GlyphPalette::Ascii,
+            0.0,
+            None,
+        );
+        renderer.frame.clone()
+    });
     Some(Thumbnail {
         id: 0,
         half_blocks: square_half_blocks(&symbols),
+        ascii_modes,
         rgba: Arc::new(rgba),
     })
 }
@@ -314,6 +354,7 @@ mod tests {
                 Some(Thumbnail {
                     id: 0,
                     half_blocks: AsciiFrame::default(),
+                    ascii_modes: std::array::from_fn(|_| AsciiFrame::default()),
                     rgba: art.clone(),
                 }),
                 CACHE_BUDGET,

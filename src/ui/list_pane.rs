@@ -1,8 +1,10 @@
 use crate::app::App;
 use crate::app::local::{EntryStatus, LocalLocation, LocalRowKey, LocalView};
 use crate::core::types::{SourceTab, format_time_ms};
+use crate::ui::art_widget::AsciiFrameWidget;
 use crate::ui::hitboxes::HitAction;
 use crate::ui::icons::fit_cells;
+use crate::ui::terminal_graphics::{PlacementRequest, RasterSource, Surface};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -36,18 +38,27 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::Local => draw_local(frame, app, chunks[2]),
         SourceTab::YouTube => unreachable!(),
         SourceTab::Radio => draw_radio_list(frame, app, chunks[2]),
+        SourceTab::Yandex => draw_yandex_list(frame, app, chunks[2]),
     }
 }
 
 fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
+    let compact = area.width < 70;
     let right_hint = match app.active_tab {
+        SourceTab::Local if compact => "сортировка".to_owned(),
         SourceTab::Local => format!(
             "сорт: {} {}",
             app.config.sort_field.label().to_lowercase(),
             app.config.sort_dir.arrow()
         ),
         SourceTab::YouTube => unreachable!(),
+        SourceTab::Radio if compact => "enter · b: ★".to_string(),
         SourceTab::Radio => "enter: играть · b: ★".to_string(),
+        SourceTab::Yandex if compact => "enter · b: лайки".to_string(),
+        SourceTab::Yandex => {
+                "enter: открыть · e: очередь · l/d: лайк/дизлайк · m: волна · t: качество · w/W: настройки"
+                .to_string()
+        }
     };
     let right_w = right_hint.width() as u16 + 1;
 
@@ -65,6 +76,7 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::Local => "/ поиск в списке...",
         SourceTab::YouTube => "/ поиск youtube или ссылка + enter...",
         SourceTab::Radio => "/ поиск радио (жанр / url) + enter...",
+        SourceTab::Yandex => "/ поиск Яндекс Музыки + enter...",
     };
 
     let field = app.search_field();
@@ -448,4 +460,271 @@ fn truncate_width(s: &str, max_w: usize) -> String {
     }
     let budget = u16::try_from(max_w - 1).unwrap_or(u16::MAX);
     format!("{}…", fit_cells(s, budget))
+}
+
+fn draw_yandex_list(frame: &mut Frame, app: &mut App, area: Rect) {
+    use crate::core::yandex::model::YandexItem;
+    use crate::core::yandex::worker::YandexTarget;
+    use crate::core::ytm::thumbnails::{LARGE_SIDE, SMALL_SIDE};
+
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+    let title = app.yandex.page.title.as_str();
+    let account = app.yandex.account_name.as_deref().unwrap_or("не подключён");
+    let subtitle = if let Some((url, code)) = &app.yandex.login_code {
+        format!("вход: {url} · код {code}")
+    } else if let Some(status) = &app.yandex.status {
+        status.clone()
+    } else if let Some(settings) = app.yandex.wave_settings {
+        format!(
+            "{account} · {title} · волна: {}, {}",
+            settings.mood_energy.as_str(),
+            settings.diversity.as_str()
+        )
+    } else if app.yandex.wave_settings_loading {
+        format!("{account} · {title} · загрузка настроек волны…")
+    } else {
+        format!("{account} · {title}")
+    };
+    let accent = Style::default()
+        .fg(Color::Rgb(255, 125, 139))
+        .add_modifier(Modifier::BOLD);
+    if app.yandex.target == YandexTarget::Home {
+        let compact = area.width < 70;
+        let (likes, likes_action, key_hint) = yandex_navigation(&app.yandex.target);
+        let likes = if compact { "♥ Лайки" } else { likes };
+        let likes_label = format!("{likes} [{key_hint}]");
+        let wave_label = if compact {
+            "≈ Волна [M]"
+        } else {
+            "≈ Моя волна [M]"
+        };
+        let likes_width = likes_label.width().min(u16::MAX as usize) as u16;
+        let wave_width = wave_label.width().min(u16::MAX as usize) as u16;
+        let header = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(likes_width),
+            Constraint::Length(1),
+            Constraint::Length(wave_width),
+        ])
+        .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(subtitle).style(Style::default().fg(Color::Rgb(130, 142, 162))),
+            header[0],
+        );
+        frame.render_widget(Paragraph::new(likes_label).style(accent), header[1]);
+        frame.render_widget(Paragraph::new(wave_label).style(accent), header[3]);
+        app.hitboxes.add(header[1], likes_action);
+        app.hitboxes.add(header[3], HitAction::YandexWave);
+    } else {
+        let (navigation, action, key_hint) = yandex_navigation(&app.yandex.target);
+        let navigation_label = format!("{navigation} [{key_hint}]");
+        let navigation_width = navigation_label.width().min(u16::MAX as usize) as u16;
+        let header = Layout::horizontal([Constraint::Min(1), Constraint::Length(navigation_width)])
+            .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(subtitle).style(Style::default().fg(Color::Rgb(130, 142, 162))),
+            header[0],
+        );
+        frame.render_widget(Paragraph::new(navigation_label).style(accent), header[1]);
+        app.hitboxes.add(header[1], action);
+    }
+
+    let grid = rows[1];
+    let large = grid.width >= 90 && grid.height >= 18;
+    let side = if large { LARGE_SIDE } else { SMALL_SIDE };
+    let cover_height = side / 2;
+    let columns = (grid.width / 19).clamp(1, 5);
+    let slot = (grid.width / columns).max(1);
+    let show_art = grid.height >= cover_height + 3 && slot >= 12;
+    let cover_height = if show_art { cover_height } else { 0 };
+    let card_height = cover_height + 2;
+    let stride = card_height + 1;
+    let rows_visible = usize::from(grid.height / stride).max(1);
+    let columns = usize::from(columns);
+    let count = app.yandex.page.items.len();
+    if count == 0 {
+        app.yandex.thumbnails.visible(&[], &[], false);
+        return;
+    }
+    let total_rows = count.div_ceil(columns);
+    let selected_row = app.yandex.selected / columns;
+    app.yandex.scroll = app
+        .yandex
+        .scroll
+        .min(total_rows.saturating_sub(rows_visible))
+        .clamp(
+            (selected_row + 1).saturating_sub(rows_visible),
+            selected_row,
+        );
+    let start = app.yandex.scroll * columns;
+    let end = (start + rows_visible * columns).min(count);
+    let visible = start..end;
+    let urls = visible
+        .clone()
+        .filter_map(|index| yandex_cover_url(&app.yandex.page.items[index]))
+        .collect::<Vec<_>>();
+    let nearby = (end..(end + columns).min(count))
+        .filter_map(|index| yandex_cover_url(&app.yandex.page.items[index]))
+        .collect::<Vec<_>>();
+    let covers = app.yandex.thumbnails.visible(
+        &urls.iter().map(String::as_str).collect::<Vec<_>>(),
+        &nearby.iter().map(String::as_str).collect::<Vec<_>>(),
+        large,
+    );
+    let mut cover_iter = covers.iter();
+    for (offset, index) in visible.enumerate() {
+        let item = &app.yandex.page.items[index];
+        let (title, detail, prefix) = match item {
+            YandexItem::Track(track) => (
+                track.title.as_str(),
+                track.artist.as_str(),
+                if track.liked == Some(true) {
+                    "♥ "
+                } else {
+                    "♡ "
+                },
+            ),
+            YandexItem::Collection(collection) => (
+                collection.title.as_str(),
+                collection.subtitle.as_str(),
+                match collection.kind {
+                    crate::core::yandex::model::YandexCollectionKind::Album => "▣ ",
+                    crate::core::yandex::model::YandexCollectionKind::Artist => "♬ ",
+                    crate::core::yandex::model::YandexCollectionKind::Playlist => "▤ ",
+                },
+            ),
+        };
+        let rect = Rect::new(
+            grid.x + (offset % columns) as u16 * slot,
+            grid.y + (offset / columns) as u16 * stride,
+            slot.saturating_sub(1),
+            card_height,
+        );
+        let cover_rect = Rect::new(
+            rect.x + rect.width.saturating_sub(cover_height * 2) / 2,
+            rect.y,
+            cover_height * 2,
+            cover_height,
+        );
+        let art = if show_art && yandex_cover_url(item).is_some() {
+            cover_iter.next().and_then(Option::as_deref)
+        } else {
+            None
+        };
+        let ready = app.graphics.enabled()
+            && art.is_some_and(|art| {
+                app.graphics.request(PlacementRequest {
+                    surface: Surface::Card(1, index),
+                    rect: cover_rect,
+                    texture_key: art.id,
+                    source: RasterSource::Thumbnail(art.rgba.clone()),
+                    mode: app.config.cover_mode,
+                    angle: 0.0,
+                })
+            });
+        if show_art && !ready {
+            if let Some(art) = art {
+                let fallback = if app.graphics.caps().effective(app.config.glyph_palette)
+                    == crate::core::types::GlyphPalette::Ascii
+                {
+                    art.ascii_for(app.config.cover_mode)
+                } else {
+                    &art.half_blocks
+                };
+                frame.render_widget(AsciiFrameWidget { frame: fallback }, cover_rect);
+            } else {
+                frame.render_widget(
+                    Paragraph::new("♪")
+                        .centered()
+                        .style(Style::default().fg(Color::Rgb(85, 92, 108))),
+                    cover_rect,
+                );
+            }
+        }
+        let selected = index == app.yandex.selected;
+        let style = if selected {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Rgb(190, 198, 212))
+        };
+        let text_rect = Rect::new(rect.x, rect.y + cover_height, rect.width, 1);
+        let sub_rect = Rect::new(rect.x, rect.y + cover_height + 1, rect.width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{prefix}{}",
+                truncate_width(title, rect.width.saturating_sub(2) as usize)
+            ))
+            .style(style),
+            text_rect,
+        );
+        frame.render_widget(
+            Paragraph::new(truncate_width(detail, rect.width as usize))
+                .style(Style::default().fg(Color::DarkGray)),
+            sub_rect,
+        );
+        app.hitboxes.add(rect, HitAction::YandexItem(index));
+    }
+}
+
+fn yandex_navigation(
+    target: &crate::core::yandex::worker::YandexTarget,
+) -> (&'static str, HitAction, &'static str) {
+    use crate::core::yandex::worker::YandexTarget;
+
+    if *target == YandexTarget::Home {
+        ("♥ Мне понравилось", HitAction::YandexLikes, "B")
+    } else {
+        ("← Библиотека", HitAction::YandexHome, "Backspace")
+    }
+}
+
+fn yandex_cover_url(item: &crate::core::yandex::model::YandexItem) -> Option<String> {
+    match item {
+        crate::core::yandex::model::YandexItem::Track(track) => track.cover_url.clone(),
+        crate::core::yandex::model::YandexItem::Collection(collection) => {
+            collection.cover_url.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod yandex_navigation_tests {
+    use super::draw_yandex_list;
+    use super::yandex_navigation;
+    use crate::app::App;
+    use crate::config::AppConfig;
+    use crate::core::yandex::worker::YandexTarget;
+    use crate::ui::hitboxes::HitAction;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn home_offers_likes_and_nested_pages_offer_library_return() {
+        assert_eq!(
+            yandex_navigation(&YandexTarget::Home),
+            ("♥ Мне понравилось", HitAction::YandexLikes, "B")
+        );
+        assert_eq!(
+            yandex_navigation(&YandexTarget::Playlist { uid: 1, kind: 2 }),
+            ("← Библиотека", HitAction::YandexHome, "Backspace")
+        );
+    }
+
+    #[test]
+    fn yandex_home_exposes_likes_and_wave_as_neighboring_controls() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let area = Rect::new(0, 0, 52, 12);
+        app.hitboxes.begin_frame(area, false);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| draw_yandex_list(frame, &mut app, area))
+            .unwrap();
+
+        let likes = app.hitboxes.target(&HitAction::YandexLikes).unwrap().rect;
+        let wave = app.hitboxes.target(&HitAction::YandexWave).unwrap().rect;
+        assert!(wave.x >= likes.right());
+    }
 }

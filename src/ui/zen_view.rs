@@ -319,6 +319,29 @@ mod hands_tests {
 
 /// Side lyrics mode: cover on the left, vertically & horizontally centered prev/active/next lyrics on the right.
 fn draw_side_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
+    if super::is_portrait(area, app.graphics.caps().cell_size()) {
+        let [cover, separator, lyrics] = Layout::vertical([
+            Constraint::Percentage(68),
+            Constraint::Length(1),
+            Constraint::Min(5),
+        ])
+        .areas(area);
+        cover_pane::draw(frame, app, cover);
+        frame.render_widget(
+            Paragraph::new("─".repeat(usize::from(separator.width)))
+                .style(Style::default().fg(Color::Rgb(42, 46, 56))),
+            separator,
+        );
+        let [_, focused, _] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(5),
+            Constraint::Min(0),
+        ])
+        .areas(lyrics);
+        draw_side_focused_lyrics(frame, app, focused);
+        return;
+    }
+
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([

@@ -563,8 +563,12 @@ pub struct CoverRenderer {
 
 impl CoverRenderer {
     pub fn new() -> Self {
+        Self::from_texture(Arc::new(CoverTexture::procedural(42)))
+    }
+
+    pub fn from_texture(texture: Arc<CoverTexture>) -> Self {
         Self {
-            texture: Arc::new(CoverTexture::procedural(42)),
+            texture,
             revision: 0,
             angle: 0.0,
             angular_vel: 0.0,

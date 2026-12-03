@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 const PREFETCH_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
-struct OpenIntent {
-    autoplay: bool,
-    resume_ms: Option<u64>,
+pub(super) struct OpenIntent {
+    pub(super) autoplay: bool,
+    pub(super) resume_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -26,6 +26,7 @@ pub(super) struct Transport {
     primed: Option<QueueTransition>,
     retried: bool,
     pending_seek: Option<RequestId>,
+    pub(super) yandex_resolving: Option<(RequestId, QueueEntryId, OpenIntent)>,
 }
 
 impl App {
@@ -75,6 +76,9 @@ impl App {
             .replace(entries, start, self.config.shuffle && !ordered);
         self.queue.continuation = continuation;
         self.queue.is_mix = mix;
+        if !mix {
+            self.yandex.cancel_wave();
+        }
         self.ytm.reset_mix();
         self.audio.set_queue_revision(self.queue.revision);
         if matches!(
@@ -93,7 +97,12 @@ impl App {
         });
     }
 
-    fn send_playable(&mut self, entry: &QueueEntry, playable: Playable, intent: OpenIntent) {
+    pub(super) fn send_playable(
+        &mut self,
+        entry: &QueueEntry,
+        playable: Playable,
+        intent: OpenIntent,
+    ) {
         let request_id = self.alloc_req();
         self.transport.active_open = Some((request_id, entry.id));
         let _ = self.audio.cmd_tx.send(AudioCommand::Open {
@@ -131,6 +140,22 @@ impl App {
                     self.open_resolved(&entry, resolved, intent);
                 } else {
                     self.resolve_current(&entry, intent);
+                }
+            }
+            QueueSource::Yandex(track) => {
+                let request_id = self.alloc_req();
+                self.transport.yandex_resolving = Some((request_id, entry.id, intent));
+                if !self
+                    .yandex
+                    .send(crate::core::yandex::worker::YandexCommand::Resolve {
+                        request_id,
+                        generation: self.yandex.generation,
+                        track: track.clone(),
+                        quality: self.yandex.quality,
+                    })
+                {
+                    self.transport.yandex_resolving = None;
+                    self.set_status("Сервис Яндекс Музыки занят. Повтори запуск трека");
                 }
             }
         }
@@ -300,6 +325,13 @@ impl App {
 
     pub(super) fn handle_opened(&mut self, request_id: RequestId) {
         if self.current_audio_request(request_id) {
+            if self
+                .queue
+                .current()
+                .is_some_and(|entry| matches!(entry.source, QueueSource::Yandex(_)))
+            {
+                self.wave_feedback_current(yamuse::RotorFeedback::TrackStarted, None);
+            }
             if let Some(meta) = self.pending_stream_meta.take() {
                 self.stream_now_playing = Some(meta);
             }
@@ -315,6 +347,41 @@ impl App {
         autoplay: bool,
     ) {
         if !self.current_audio_request(request_id) {
+            return;
+        }
+        if let Some(entry) = self
+            .queue
+            .current()
+            .filter(|entry| {
+                entry.track_id == track_id && matches!(entry.source, QueueSource::Yandex(_))
+            })
+            .cloned()
+        {
+            if let QueueSource::Yandex(track) = &entry.source {
+                let retry_id = self.alloc_req();
+                self.transport.yandex_resolving = Some((
+                    retry_id,
+                    entry.id,
+                    OpenIntent {
+                        autoplay,
+                        resume_ms: Some(position_ms),
+                    },
+                ));
+                if !self
+                    .yandex
+                    .send(crate::core::yandex::worker::YandexCommand::Resolve {
+                        request_id: retry_id,
+                        generation: self.yandex.generation,
+                        track: track.clone(),
+                        quality: self.yandex.quality,
+                    })
+                {
+                    self.transport.yandex_resolving = None;
+                    self.playback_error("Не удалось обновить ссылку Яндекс Музыки");
+                } else {
+                    self.set_status("Обновляю ссылку на аудио Яндекс Музыки…");
+                }
+            }
             return;
         }
         let Some(entry) = self
@@ -483,6 +550,23 @@ impl App {
                 .current()
                 .is_some_and(|entry| entry.track_id == track_id)
         {
+            if self
+                .queue
+                .current()
+                .is_some_and(|entry| matches!(entry.source, QueueSource::Yandex(_)))
+            {
+                let seconds = self
+                    .snapshot
+                    .duration_ms
+                    .or_else(|| {
+                        self.queue.current().and_then(|entry| match &entry.source {
+                            QueueSource::Yandex(track) => track.duration_ms,
+                            _ => None,
+                        })
+                    })
+                    .map(|duration_ms| duration_ms as f64 / 1000.0);
+                self.wave_feedback_current(yamuse::RotorFeedback::TrackFinished, seconds);
+            }
             self.transport.active_open = None;
             self.handle_track_ended();
         }
@@ -502,6 +586,16 @@ impl App {
         if self.queue.current().is_none() {
             self.play_current_tab_selection();
             return;
+        }
+        if self
+            .queue
+            .current()
+            .is_some_and(|entry| matches!(entry.source, QueueSource::Yandex(_)))
+        {
+            self.wave_feedback_current(
+                yamuse::RotorFeedback::Skip,
+                Some(self.snapshot.position_ms as f64 / 1000.0),
+            );
         }
         self.revoke_prime();
         if let Some(pos) = self.queue.next(self.config.repeat, false) {

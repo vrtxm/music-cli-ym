@@ -1,4 +1,5 @@
 use crate::core::types::{RepeatMode, RequestId, TrackId, TrackMeta, YtTrackItem};
+use crate::core::yandex::model::YandexTrack;
 use crate::core::ytm::model::{BrowseTarget, Continuation};
 use rand::seq::SliceRandom;
 use std::hash::{Hash, Hasher};
@@ -10,6 +11,7 @@ pub struct QueueEntryId(u64);
 pub enum QueueSource {
     Local,
     Ytm(YtTrackItem),
+    Yandex(YandexTrack),
     Radio(Box<TrackMeta>),
 }
 
@@ -62,6 +64,9 @@ impl QueueState {
     }
 
     pub fn append(&mut self, entries: Vec<(TrackId, QueueSource)>) {
+        if entries.is_empty() {
+            return;
+        }
         for (track_id, source) in entries {
             self.last_id += 1;
             self.entries.push(QueueEntry {
@@ -71,6 +76,7 @@ impl QueueState {
                 original_slot: self.entries.len(),
             });
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -153,6 +159,47 @@ impl QueueState {
         self.entries.iter().any(|entry| entry.track_id == id)
     }
 
+    pub fn contains_yandex_track(&self, provider_id: &str) -> bool {
+        let track_id = provider_id.split(':').next().unwrap_or(provider_id);
+        self.entries.iter().any(|entry| {
+            matches!(&entry.source, QueueSource::Yandex(track)
+                if track.id.split(':').next().unwrap_or(track.id.as_str()) == track_id)
+        })
+    }
+
+    pub fn set_yandex_liked(&mut self, provider_id: &str, liked: bool) {
+        for entry in &mut self.entries {
+            if let QueueSource::Yandex(track) = &mut entry.source
+                && track.id == provider_id
+            {
+                track.liked = Some(liked);
+            }
+        }
+    }
+
+    /// Drop queued Yandex recommendations after the current item.
+    pub fn clear_upcoming_yandex(&mut self) -> bool {
+        let Some(position) = self.position else {
+            return false;
+        };
+        let original_len = self.entries.len();
+        self.entries = self
+            .entries
+            .drain(..)
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let keep = index <= position || !matches!(entry.source, QueueSource::Yandex(_));
+                if keep { Some(entry) } else { None }
+            })
+            .collect();
+        if self.entries.len() != original_len {
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub fn track_ids(&self) -> Vec<TrackId> {
         self.entries.iter().map(|entry| entry.track_id).collect()
@@ -162,6 +209,12 @@ impl QueueState {
 pub fn ytm_track_id(video_id: &str) -> TrackId {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     ("ytm", video_id).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn yandex_track_id(track_id: &str) -> TrackId {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("yandex", track_id).hash(&mut hasher);
     hasher.finish()
 }
 

@@ -1,10 +1,12 @@
 pub mod local;
 mod transport;
+mod yandex;
 pub mod ytm;
 pub mod ytm_account;
 
 use self::local::{LocalRow, LocalState};
 use self::transport::Transport;
+use self::yandex::YandexState;
 use self::ytm::YtmState;
 use crate::config::{
     AppConfig, LibraryOrigin, StartupLibrary, library_cache_path, load_config, normalize_roots,
@@ -93,6 +95,11 @@ pub struct App {
     pub queue: QueueState,
     transport: Transport,
     pub ytm: YtmState,
+    pub yandex: YandexState,
+    #[cfg(target_os = "linux")]
+    mpris_tx: Sender<crate::core::mpris::Snapshot>,
+    #[cfg(target_os = "linux")]
+    mpris_rx: Receiver<crate::core::mpris::Action>,
     catalog_tx: Sender<CatalogRequest>,
     catalog_rx: Receiver<CatalogResponse>,
     resolve_tx: Sender<ResolveRequest>,
@@ -105,6 +112,8 @@ pub struct App {
     pub search_focused: bool,
     pub show_help: bool,
     pub show_settings: bool,
+    pub show_wave_menu: bool,
+    pub wave_menu_focus: usize,
     pub show_folder_picker: bool,
     pub folder_input: TextField,
     pub folder_presets: Vec<(String, PathBuf)>,
@@ -159,6 +168,7 @@ impl App {
         app.local.cache_path = Some(library_cache_path());
         app.start_library_scan();
         app.restore_ytm_account();
+        app.switch_tab(SourceTab::Yandex);
         if persist_roots {
             app.persist_library_roots();
         }
@@ -174,6 +184,8 @@ impl App {
         let (resolve_results, resolve_rx) = crossbeam_channel::bounded(16);
         let resolve_tx = spawn_resolver("ytm-resolve", resolve_results.clone());
         let prefetch_tx = spawn_resolver("ytm-prefetch", resolve_results);
+        #[cfg(target_os = "linux")]
+        let (mpris_tx, mpris_rx) = crate::core::mpris::spawn();
         Self {
             saved_config: config.clone(),
             zen_hands: config.zen_hands,
@@ -208,6 +220,11 @@ impl App {
             queue: QueueState::default(),
             transport: Transport::default(),
             ytm: YtmState::default(),
+            yandex: YandexState::default(),
+            #[cfg(target_os = "linux")]
+            mpris_tx,
+            #[cfg(target_os = "linux")]
+            mpris_rx,
             catalog_tx,
             catalog_rx,
             resolve_tx,
@@ -219,6 +236,8 @@ impl App {
             search_focused: false,
             show_help: false,
             show_settings: false,
+            show_wave_menu: false,
+            wave_menu_focus: 0,
             show_folder_picker: false,
             folder_input: TextField::default(),
             folder_presets: Vec::new(),
@@ -318,6 +337,9 @@ impl App {
         while let Ok(response) = self.resolve_rx.try_recv() {
             self.handle_resolve(response);
         }
+        self.handle_yandex_events();
+        #[cfg(target_os = "linux")]
+        self.sync_mpris();
 
         // Downloads, helper installation and station discovery run on the auxiliary lane.
         while let Ok(res) = self.stream_res_rx.try_recv() {
@@ -473,6 +495,19 @@ impl App {
         {
             self.loaded_lyrics_track = Some(tid);
             self.lyrics_scroll = 0;
+            if let Some(crate::core::queue::QueueSource::Yandex(track)) = self
+                .queue
+                .current()
+                .filter(|entry| entry.track_id == tid)
+                .map(|entry| &entry.source)
+            {
+                let _ = self
+                    .yandex
+                    .send(crate::core::yandex::worker::YandexCommand::Lyrics {
+                        track_id: tid,
+                        provider_id: track.id.clone(),
+                    });
+            }
             if let Some(meta) = self.current_track().cloned() {
                 self.lyrics = LyricsState::Loading { track_id: tid };
                 let _ = self.lyrics_req_tx.try_send(LyricsRequest {
@@ -488,7 +523,12 @@ impl App {
 
         // Apply loaded lyrics only if they still match the current track
         while let Ok(loaded) = self.lyrics_res_rx.try_recv() {
-            if self.loaded_lyrics_track == Some(loaded.track_id) {
+            let yandex_lyrics = matches!(
+                &self.lyrics,
+                LyricsState::Synced { source, .. } | LyricsState::Plain { source, .. }
+                    if source == "Яндекс Музыка"
+            );
+            if self.loaded_lyrics_track == Some(loaded.track_id) && !yandex_lyrics {
                 self.lyrics = loaded.state;
             }
         }
@@ -498,6 +538,71 @@ impl App {
         self.analyzer.update(dt_secs, is_playing);
 
         self.drain_library_events();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_mpris(&mut self) {
+        while let Ok(action) = self.mpris_rx.try_recv() {
+            use crate::core::mpris::Action;
+            match action {
+                Action::PlayPause => self.toggle_pause(),
+                Action::Play => {
+                    if self.snapshot.state == TransportState::Stopped {
+                        self.play_or_restart_queue();
+                    } else if self.snapshot.state == TransportState::Paused {
+                        self.toggle_pause();
+                    }
+                }
+                Action::Pause => {
+                    if self.snapshot.state == TransportState::Playing {
+                        self.toggle_pause();
+                    }
+                }
+                Action::Stop => {
+                    let _ = self.audio.cmd_tx.send(AudioCommand::Stop);
+                }
+                Action::Next => self.next_track(),
+                Action::Previous => self.prev_track(),
+                Action::Seek(position_us) => self.seek_to_ms((position_us.max(0) / 1000) as u64),
+                Action::SetVolume(volume) => self.adjust_volume(volume as f32 - self.config.volume),
+                Action::Quit => {}
+            }
+        }
+        let track = self.current_track();
+        let status = match self.snapshot.state {
+            TransportState::Playing | TransportState::Buffering => {
+                mpris_server::PlaybackStatus::Playing
+            }
+            TransportState::Paused => mpris_server::PlaybackStatus::Paused,
+            TransportState::Stopped => mpris_server::PlaybackStatus::Stopped,
+        };
+        let (title, artist, album, art_url, track_id, duration_us) = if let Some(track) = track {
+            let art = match &track.source {
+                TrackSource::HttpVod { cover_url, .. } => cover_url.clone(),
+                _ => None,
+            };
+            (
+                Some(track.title.clone()),
+                Some(track.artist.clone()),
+                Some(track.album.clone()),
+                art,
+                Some(format!("/org/mpris/MediaPlayer2/Track/{}", track.id)),
+                track.duration_ms.map(|ms| (ms as i64).saturating_mul(1000)),
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+        let _ = self.mpris_tx.try_send(crate::core::mpris::Snapshot {
+            title,
+            artist,
+            album,
+            art_url,
+            track_id,
+            duration_us,
+            position_us: (self.snapshot.position_ms as i64).saturating_mul(1000),
+            volume: self.config.volume as f64,
+            status,
+        });
     }
 
     fn drain_library_events(&mut self) {
@@ -623,6 +728,7 @@ impl App {
 
     pub fn has_modal(&self) -> bool {
         self.show_settings
+            || self.show_wave_menu
             || self.show_folder_picker
             || self.show_help
             || self.ytm.account.dialog.is_some()
@@ -705,6 +811,7 @@ impl App {
             SourceTab::Local => self.local.search(),
             SourceTab::YouTube => &self.ytm.search,
             SourceTab::Radio => &self.radio_search,
+            SourceTab::Yandex => &self.yandex.search,
         }
     }
 
@@ -713,6 +820,7 @@ impl App {
             SourceTab::Local => self.local.search_mut(),
             SourceTab::YouTube => &mut self.ytm.search,
             SourceTab::Radio => &mut self.radio_search,
+            SourceTab::Yandex => &mut self.yandex.search,
         }
     }
 
@@ -724,6 +832,9 @@ impl App {
             self.ytm.expanded = false;
             self.show_split();
             self.start_ytm_browser();
+        }
+        if tab == SourceTab::Yandex {
+            self.yandex_switch();
         }
         if tab == SourceTab::Radio && !self.radio_loaded_once && !self.radio_busy {
             self.radio_busy = true;
@@ -745,6 +856,7 @@ impl App {
                     .stream_req_tx
                     .try_send(StreamRequest::RadioSearch { query: q });
             }
+            SourceTab::Yandex => self.yandex_submit_search(),
         }
     }
 
@@ -795,6 +907,7 @@ impl App {
                     );
                 }
             }
+            SourceTab::Yandex => self.yandex_activate(),
         }
     }
 
@@ -977,6 +1090,7 @@ impl App {
                         (self.radio_selected as isize + delta).clamp(0, max_i as isize) as usize;
                 }
             }
+            SourceTab::Yandex => self.yandex.move_selection(delta),
         }
     }
 
@@ -997,6 +1111,7 @@ impl App {
                     self.play_current_tab_selection();
                 }
             }
+            SourceTab::Yandex => {}
         }
     }
 

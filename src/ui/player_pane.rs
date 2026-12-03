@@ -76,20 +76,32 @@ fn draw_controls(frame: &mut Frame, app: &mut App, btn_area: Rect, aux_area: Rec
     let icons = ControlIcons::for_set(app.config.icon_set);
     let is_playing = app.snapshot.state == TransportState::Playing;
     let play_glyph = if is_playing { "||" } else { icons.play };
-
-    // Clean borderless CLI controls, evenly spaced and centered
-    let w_seek = cells("-10") + 2;
-    let w_prev = cells(icons.previous) + 2;
-    let w_next = cells(icons.next) + 2;
-    let w_play = cells(icons.play).max(cells("||")) + 2;
-    let gap: u16 = 2;
-    let total_w = 2 * w_seek + w_prev + w_play + w_next + 4 * gap;
+    let current_yandex_like = app.queue.current().and_then(|entry| match &entry.source {
+        crate::core::queue::QueueSource::Yandex(track) => track.liked,
+        _ => None,
+    });
+    let is_yandex = app
+        .queue
+        .current()
+        .is_some_and(|entry| matches!(entry.source, crate::core::queue::QueueSource::Yandex(_)));
+    let compact = btn_area.width < 42;
+    let gap = if compact { 1 } else { 2 };
+    let padding = if compact { 0 } else { 2 };
+    let w_like = if compact { 1 } else { cells("♥ L") };
+    let w_dislike = if compact { 1 } else { cells("↓ D") };
+    let w_seek = cells("-10") + padding;
+    let w_prev = cells(icons.previous) + padding;
+    let w_next = cells(icons.next) + padding;
+    let w_play = cells(icons.play).max(cells("||")) + padding;
+    let total_w = w_like + w_dislike + 2 * w_seek + w_prev + w_play + w_next + 6 * gap;
     let left_pad = btn_area.width.saturating_sub(total_w) / 2;
 
     let btns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Length(left_pad),
+            Constraint::Length(w_like), // Like current Yandex track
+            Constraint::Length(gap),
             Constraint::Length(w_seek), // -10
             Constraint::Length(gap),
             Constraint::Length(w_prev), // |◀
@@ -99,50 +111,97 @@ fn draw_controls(frame: &mut Frame, app: &mut App, btn_area: Rect, aux_area: Rec
             Constraint::Length(w_next), // ▶|
             Constraint::Length(gap),
             Constraint::Length(w_seek), // +10
+            Constraint::Length(gap),
+            Constraint::Length(w_dislike), // Dislike current Yandex track
             Constraint::Min(0),
         ])
         .split(btn_area);
 
-    app.hitboxes.add(btns[1], HitAction::Back10);
-    app.hitboxes.add(btns[3], HitAction::Previous);
-    app.hitboxes.add(btns[5], HitAction::PlayPause);
-    app.hitboxes.add(btns[7], HitAction::Next);
-    app.hitboxes.add(btns[9], HitAction::Forward10);
+    if is_yandex {
+        app.hitboxes.add(btns[1], HitAction::YandexLikeCurrent);
+        app.hitboxes.add(btns[13], HitAction::YandexDislikeCurrent);
+    }
+    app.hitboxes.add(btns[3], HitAction::Back10);
+    app.hitboxes.add(btns[5], HitAction::Previous);
+    app.hitboxes.add(btns[7], HitAction::PlayPause);
+    app.hitboxes.add(btns[9], HitAction::Next);
+    app.hitboxes.add(btns[11], HitAction::Forward10);
 
     let normal = Style::default().fg(Color::Rgb(185, 195, 210));
+    let dim = Style::default().fg(Color::Rgb(85, 92, 108));
     let primary = Style::default()
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
+    let like_style = if !is_yandex {
+        dim
+    } else if current_yandex_like == Some(true) {
+        Style::default()
+            .fg(Color::LightRed)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        normal
+    };
+    let yandex_like = if is_yandex {
+        let heart = if current_yandex_like == Some(true) {
+            "♥"
+        } else {
+            "♡"
+        };
+        if compact {
+            heart.to_owned()
+        } else {
+            format!("{heart} L")
+        }
+    } else {
+        String::new()
+    };
+    let yandex_dislike = if is_yandex {
+        if compact { "↓" } else { "↓ D" }
+    } else {
+        ""
+    };
 
     frame.render_widget(
-        Paragraph::new("-10")
-            .style(normal)
+        Paragraph::new(yandex_like)
+            .style(like_style)
             .alignment(Alignment::Center),
         btns[1],
     );
     frame.render_widget(
-        Paragraph::new(icons.previous)
+        Paragraph::new("-10")
             .style(normal)
             .alignment(Alignment::Center),
         btns[3],
     );
     frame.render_widget(
+        Paragraph::new(icons.previous)
+            .style(normal)
+            .alignment(Alignment::Center),
+        btns[5],
+    );
+    frame.render_widget(
         Paragraph::new(play_glyph)
             .style(primary)
             .alignment(Alignment::Center),
-        btns[5],
+        btns[7],
     );
     frame.render_widget(
         Paragraph::new(icons.next)
             .style(normal)
             .alignment(Alignment::Center),
-        btns[7],
+        btns[9],
     );
     frame.render_widget(
         Paragraph::new("+10")
             .style(normal)
             .alignment(Alignment::Center),
-        btns[9],
+        btns[11],
+    );
+    frame.render_widget(
+        Paragraph::new(yandex_dislike)
+            .style(if is_yandex { normal } else { dim })
+            .alignment(Alignment::Center),
+        btns[13],
     );
 
     draw_aux_controls(frame, app, aux_area, &icons);
@@ -210,6 +269,59 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
             .alignment(Alignment::Center),
         aux[5],
     );
+}
+
+#[cfg(test)]
+mod yandex_transport_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::core::queue::{QueueSource, yandex_track_id};
+    use crate::core::yandex::model::YandexTrack;
+    use crate::ui::hitboxes::HitAction;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn yandex_like_buttons_sit_outside_the_seek_controls() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.queue.replace(
+            vec![(
+                yandex_track_id("42:9"),
+                QueueSource::Yandex(YandexTrack {
+                    id: "42:9".into(),
+                    title: "track".into(),
+                    artist: "artist".into(),
+                    album: "album".into(),
+                    duration_ms: Some(180_000),
+                    cover_url: None,
+                    liked: Some(false),
+                    available: true,
+                    radio_batch_id: None,
+                }),
+            )],
+            0,
+            false,
+        );
+        let area = Rect::new(0, 0, 52, 40);
+        app.hitboxes.begin_frame(area, false);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app, area)).unwrap();
+
+        let like = app
+            .hitboxes
+            .target(&HitAction::YandexLikeCurrent)
+            .unwrap()
+            .rect;
+        let back = app.hitboxes.target(&HitAction::Back10).unwrap().rect;
+        let forward = app.hitboxes.target(&HitAction::Forward10).unwrap().rect;
+        let dislike = app
+            .hitboxes
+            .target(&HitAction::YandexDislikeCurrent)
+            .unwrap()
+            .rect;
+        assert!(like.right() <= back.x);
+        assert!(dislike.x >= forward.right());
+    }
 }
 
 fn draw_progress(frame: &mut Frame, app: &mut App, area: Rect) {

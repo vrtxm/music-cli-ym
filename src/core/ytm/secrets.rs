@@ -84,7 +84,7 @@ impl PrivateDir {
         Self::in_directory(&std::env::temp_dir())
     }
 
-    fn in_directory(parent: &Path) -> io::Result<Self> {
+    pub(crate) fn in_directory(parent: &Path) -> io::Result<Self> {
         let path = parent.join(format!("music-cli-{:032x}", rand::random::<u128>()));
         #[cfg(unix)]
         {
@@ -128,7 +128,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn dpapi(input: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn dpapi(input: &[u8], protect: bool) -> io::Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{

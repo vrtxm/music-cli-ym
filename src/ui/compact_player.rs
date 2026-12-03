@@ -3,7 +3,7 @@ use crate::core::types::{CoverMode, GlyphPalette, TransportState, format_time_ms
 use crate::ui::art_widget::AsciiFrameWidget;
 use crate::ui::cover_pane::request_cover;
 use crate::ui::hitboxes::HitAction;
-use crate::ui::icons::fit_cells;
+use crate::ui::icons::{cells, fit_cells};
 use crate::ui::terminal_graphics::Surface;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,6 +12,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.width < 52 {
+        draw_narrow(frame, app, area);
+        return;
+    }
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -73,7 +77,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let label = app.current_track().map_or_else(
         || "Нет активного трека".to_owned(),
-        |track| format!("{} · {}", track.title, track.artist),
+        |track| {
+            let heart = app
+                .queue
+                .current()
+                .and_then(|entry| match &entry.source {
+                    crate::core::queue::QueueSource::Yandex(track) => {
+                        Some(if track.liked == Some(true) {
+                            "♥ "
+                        } else {
+                            "♡ "
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap_or("");
+            format!("{heart}{} · {}", track.title, track.artist)
+        },
     );
     frame.render_widget(
         Paragraph::new(fit_cells(&label, cols[1].width))
@@ -133,6 +153,122 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+pub fn height_for_width(width: u16) -> u16 {
+    if width < 52 { 4 } else { 3 }
+}
+
+fn draw_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let muted = Style::new().fg(Color::Rgb(153, 165, 187));
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(rows[0].width)))
+            .style(Style::new().fg(Color::Rgb(56, 64, 82))),
+        rows[0],
+    );
+
+    let label = app.current_track().map_or_else(
+        || "Нет активного трека".to_owned(),
+        |track| {
+            let heart = app
+                .queue
+                .current()
+                .and_then(|entry| match &entry.source {
+                    crate::core::queue::QueueSource::Yandex(track) => {
+                        Some(if track.liked == Some(true) {
+                            "♥ "
+                        } else {
+                            "♡ "
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap_or("");
+            format!("{heart}{} · {}", track.title, track.artist)
+        },
+    );
+    frame.render_widget(
+        Paragraph::new(fit_cells(&label, rows[1].width))
+            .style(Style::new().add_modifier(Modifier::BOLD)),
+        rows[1],
+    );
+
+    let previous = "‹";
+    let play = if app.snapshot.state == TransportState::Playing {
+        "Ⅱ"
+    } else {
+        "▶"
+    };
+    let next = "›";
+    let volume = format!("{}%", (app.config.volume * 100.0).round());
+    let view = "Плеер";
+    let prev_width = cells(previous) + 2;
+    let play_width = cells(play) + 2;
+    let next_width = cells(next) + 2;
+    let volume_width = cells(&volume) + 2;
+    let view_width = cells(view) + 2;
+    let controls = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(prev_width),
+        Constraint::Length(1),
+        Constraint::Length(play_width),
+        Constraint::Length(1),
+        Constraint::Length(next_width),
+        Constraint::Length(1),
+        Constraint::Length(volume_width),
+        Constraint::Length(1),
+        Constraint::Length(view_width),
+        Constraint::Min(0),
+    ])
+    .split(rows[2]);
+    for (rect, label, action) in [
+        (controls[1], previous, HitAction::Previous),
+        (controls[3], play, HitAction::PlayPause),
+        (controls[5], next, HitAction::Next),
+        (controls[7], volume.as_str(), HitAction::Volume),
+        (controls[9], view, HitAction::PlayerView),
+    ] {
+        frame.render_widget(Paragraph::new(label).style(muted).centered(), rect);
+        app.hitboxes.add(rect, action);
+    }
+    let duration = app.snapshot.duration_ms.filter(|&ms| ms > 0);
+    let time = if let Some(duration) = duration {
+        format!(
+            "{} / {}",
+            format_time_ms(app.snapshot.position_ms),
+            format_time_ms(duration)
+        )
+    } else if app.snapshot.track_id.is_some() {
+        format_time_ms(app.snapshot.position_ms)
+    } else {
+        "–:––".into()
+    };
+    let time_width = cells(&time).saturating_add(2);
+    let [time_area, progress] =
+        Layout::horizontal([Constraint::Length(time_width), Constraint::Min(0)]).areas(rows[3]);
+    frame.render_widget(Paragraph::new(time).style(muted), time_area);
+    let width = usize::from(progress.width);
+    let filled = duration.map_or(0, |duration| {
+        ((app.snapshot.position_ms.min(duration) as u128 * width as u128) / duration as u128)
+            as usize
+    });
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("━".repeat(filled), Style::new().fg(Color::LightRed)),
+            Span::styled("─".repeat(width.saturating_sub(filled)), muted),
+        ])),
+        progress,
+    );
+    if app.snapshot.seekable && duration.is_some() {
+        app.hitboxes.add(progress, HitAction::Progress);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +279,7 @@ mod tests {
 
     #[test]
     fn controls_are_pinned_to_bottom_and_only_seekable_known_vod_has_a_progress_target() {
-        for (width, height) in [(80, 24), (120, 36)] {
+        for (width, height) in [(40, 24), (80, 24), (120, 36)] {
             let (mut app, audio, _) = App::for_test(AppConfig::default());
             app.switch_tab(SourceTab::YouTube);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -201,5 +337,12 @@ mod tests {
                 AudioCommand::SetVolume(1.0)
             ));
         }
+    }
+
+    #[test]
+    fn narrow_compact_player_reserves_four_rows_for_title_controls_and_progress() {
+        assert_eq!(height_for_width(40), 4);
+        assert_eq!(height_for_width(51), 4);
+        assert_eq!(height_for_width(52), 3);
     }
 }

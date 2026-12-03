@@ -3,7 +3,10 @@ pub mod audio;
 pub mod fft;
 pub mod library;
 pub mod lyrics;
+#[cfg(target_os = "linux")]
+pub mod mpris;
 pub mod queue;
 pub mod stream;
 pub mod types;
+pub mod yandex;
 pub mod ytm;

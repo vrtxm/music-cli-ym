@@ -1,6 +1,5 @@
 use crate::app::App;
 use crate::core::art::AsciiFrame;
-use crate::core::types::CoverMode;
 use crate::core::ytm::model::{BrowseTarget, YtmItem};
 use crate::core::ytm::thumbnails::{LARGE_SIDE, SMALL_SIDE};
 use crate::ui::art_widget::AsciiFrameWidget;
@@ -323,16 +322,25 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
                     rect: cover,
                     texture_key: art.id,
                     source: RasterSource::Thumbnail(art.rgba.clone()),
-                    mode: CoverMode::StaticGlow,
+                    mode: app.config.cover_mode,
                     angle: 0.0,
                 })
             });
+        let fallback_art = art.filter(|_| !ready).map(|art| {
+            if app.graphics.caps().effective(app.config.glyph_palette)
+                == crate::core::types::GlyphPalette::Ascii
+            {
+                art.ascii_for(app.config.cover_mode)
+            } else {
+                &art.half_blocks
+            }
+        });
         draw_card(
             frame,
             item,
             rect,
             cover,
-            art.filter(|_| !ready).map(|art| &art.half_blocks),
+            fallback_art,
             selected,
             ready,
             app.ytm.account.pending_for(item),
@@ -454,8 +462,13 @@ mod tests {
             let (mut app, _, _) = App::for_test(AppConfig::default());
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let tabs = |app: &App| {
-                [SourceTab::Local, SourceTab::YouTube, SourceTab::Radio]
-                    .map(|tab| app.hitboxes.target(&HitAction::Tab(tab)).unwrap().rect)
+                [
+                    SourceTab::Local,
+                    SourceTab::YouTube,
+                    SourceTab::Radio,
+                    SourceTab::Yandex,
+                ]
+                .map(|tab| app.hitboxes.target(&HitAction::Tab(tab)).unwrap().rect)
             };
             draw(&mut terminal, &mut app);
             let split_tabs = tabs(&app);
@@ -464,7 +477,8 @@ mod tests {
                 [
                     Rect::new(0, 0, 11, 1),
                     Rect::new(14, 0, 9, 1),
-                    Rect::new(26, 0, 7, 1)
+                    Rect::new(26, 0, 7, 1),
+                    Rect::new(36, 0, 8, 1)
                 ]
             );
             click(&mut app, HitAction::Tab(SourceTab::Radio));

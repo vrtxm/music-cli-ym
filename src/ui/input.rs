@@ -127,6 +127,34 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if app.show_wave_menu {
+        if let Some(code) = command_key(key) {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
+                    app.show_wave_menu = false;
+                    app.hitboxes.invalidate();
+                }
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                    if app.yandex.wave_settings.is_some() {
+                        app.wave_menu_focus = app.wave_menu_focus.saturating_sub(1);
+                    } else {
+                        app.wave_menu_focus = if app.wave_menu_focus == 10 { 9 } else { 10 };
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                    if app.yandex.wave_settings.is_some() {
+                        app.wave_menu_focus = (app.wave_menu_focus + 1).min(10);
+                    } else {
+                        app.wave_menu_focus = if app.wave_menu_focus == 9 { 10 } else { 9 };
+                    }
+                }
+                KeyCode::Enter => activate_wave_menu(app, app.wave_menu_focus),
+                _ => {}
+            }
+        }
+        return;
+    }
+
     let code = command_key(key);
     if app.search_focused {
         if app.search_field_mut().handle_key(key) {
@@ -216,6 +244,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     SourceTab::Local => app.go_up_local(),
                     SourceTab::YouTube => app.ytm_back(),
                     SourceTab::Radio => {}
+                    SourceTab::Yandex => app.yandex.load_home(),
                 }
             }
         }
@@ -233,6 +262,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.move_active_list(-1);
             }
         }
+        KeyCode::PageDown if app.active_tab == SourceTab::Yandex => {
+            app.move_active_list(15);
+            app.yandex.load_more();
+        }
         KeyCode::PageDown => app.move_active_list(15),
         KeyCode::PageUp => app.move_active_list(-15),
         KeyCode::Home => {
@@ -241,6 +274,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 SourceTab::Local => app.selected_idx = 0,
                 SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
                 SourceTab::Radio => app.radio_selected = 0,
+                SourceTab::Yandex => app.yandex.selected = 0,
             }
         }
         KeyCode::End => {
@@ -252,6 +286,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
                 SourceTab::Radio if !app.radio_stations.is_empty() => {
                     app.radio_selected = app.radio_stations.len() - 1;
+                }
+                SourceTab::Yandex if !app.yandex.page.items.is_empty() => {
+                    app.yandex.selected = app.yandex.page.items.len() - 1
                 }
                 _ => {}
             }
@@ -283,11 +320,38 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('v') | KeyCode::Char('V') => app.cycle_cover_mode(),
         KeyCode::Char('g') | KeyCode::Char('G') => app.cycle_glyph_palette(),
         KeyCode::Char('h' | 'H') => app.toggle_zen_hands(),
+        KeyCode::Char('e' | 'E') if app.active_tab == SourceTab::Yandex => app.yandex_enqueue(),
         KeyCode::Char('e') | KeyCode::Char('E') => app.cycle_visualizer_mode(),
         KeyCode::Char('m' | 'M')
             if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split =>
         {
             app.ytm_start_mix()
+        }
+        KeyCode::Char('m' | 'M') if app.active_tab == SourceTab::Yandex => app.yandex_wave(),
+        KeyCode::Char('a' | 'A') if app.active_tab == SourceTab::Yandex => app.yandex_login(),
+        KeyCode::Char('l' | 'L') if app.active_tab == SourceTab::Yandex => {
+            app.yandex_like_selected(false)
+        }
+        KeyCode::Char('d' | 'D') if app.active_tab == SourceTab::Yandex => {
+            app.yandex_like_selected(true)
+        }
+        KeyCode::Char('b' | 'B') if app.active_tab == SourceTab::Yandex => app.yandex.load_likes(),
+        KeyCode::Char('u' | 'U') if app.active_tab == SourceTab::Yandex => {
+            app.yandex.load_playlists()
+        }
+        KeyCode::Char('x' | 'X') if app.active_tab == SourceTab::Yandex => app.yandex_logout(),
+        KeyCode::Char('t' | 'T') if app.active_tab == SourceTab::Yandex => {
+            app.yandex.toggle_quality()
+        }
+        KeyCode::Char('w' | 'W') if app.active_tab == SourceTab::Yandex => {
+            app.show_wave_menu = true;
+            app.yandex.open_wave_menu();
+            app.wave_menu_focus = if app.yandex.wave_settings.is_some() {
+                0
+            } else {
+                9
+            };
+            app.hitboxes.invalidate();
         }
         KeyCode::Char('d') | KeyCode::Char('D') => app.download_selected_yt(),
         KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -301,6 +365,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('1') => app.switch_tab(SourceTab::Local),
         KeyCode::Char('2') => app.switch_tab(SourceTab::YouTube),
         KeyCode::Char('3') => app.switch_tab(SourceTab::Radio),
+        KeyCode::Char('4') => app.switch_tab(SourceTab::Yandex),
         _ => {}
     }
 }
@@ -348,12 +413,14 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::Volume => app.adjust_volume(-0.05 * scroll as f32),
             HitAction::TrackList => app.move_active_list(scroll * 3),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
+            HitAction::YandexItem(..) => app.move_active_list(scroll * 3),
             _ => {}
         }
         app.hitboxes.invalidate();
     } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
         match target.action {
             HitAction::Settings(action) => settings::activate(app, action),
+            HitAction::YandexWaveMenu(index) => activate_wave_menu(app, index),
             HitAction::Back10 => app.seek_relative_ms(-10_000),
             HitAction::Previous => app.prev_track(),
             HitAction::PlayPause => app.toggle_pause(),
@@ -392,6 +459,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.ytm_focus_card(shelf, card);
                 app.ytm_activate();
             }
+            HitAction::YandexItem(index) => {
+                app.yandex.selected = index;
+                app.yandex_activate();
+            }
+            HitAction::YandexLikes => app.yandex.load_likes(),
+            HitAction::YandexHome => app.yandex.load_home(),
+            HitAction::YandexWave => app.yandex_wave(),
+            HitAction::YandexLikeCurrent => app.yandex_like_current(false),
+            HitAction::YandexDislikeCurrent => app.yandex_like_current(true),
             HitAction::YtmMood(index) => app.ytm_mood(index),
             HitAction::YtmMoodScroll(delta) => {
                 app.ytm.current.mood_scroll = app
@@ -412,6 +488,37 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::Volume | HitAction::SettingsViewport => {}
         }
     }
+}
+
+fn activate_wave_menu(app: &mut App, index: usize) {
+    match index {
+        0..=4 => {
+            let mood = [
+                yamuse::MoodEnergy::All,
+                yamuse::MoodEnergy::Fun,
+                yamuse::MoodEnergy::Active,
+                yamuse::MoodEnergy::Calm,
+                yamuse::MoodEnergy::Sad,
+            ][index];
+            app.yandex.set_wave_mood(mood);
+        }
+        5..=8 => {
+            let diversity = [
+                yamuse::Diversity::Default,
+                yamuse::Diversity::Favorite,
+                yamuse::Diversity::Popular,
+                yamuse::Diversity::Discover,
+            ][index - 5];
+            app.yandex.set_wave_diversity(diversity);
+        }
+        9 => {
+            app.show_wave_menu = false;
+            app.yandex_shake_wave();
+        }
+        10 => app.show_wave_menu = false,
+        _ => {}
+    }
+    app.hitboxes.invalidate();
 }
 
 #[cfg(test)]
