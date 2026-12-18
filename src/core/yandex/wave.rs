@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MUSIC_CLIENT: &str = "YandexMusicAndroid/24023621";
+const MUSIC_CLIENT: &str = "YandexMusicWebNext/1.0.0";
+const WEB_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0";
+const WEB_WAVE_FROM: &str = "web-wave_landing_screen-radio-wheel-default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaveApiError {
@@ -111,12 +114,22 @@ impl WaveSessionApi {
     }
 
     pub async fn create(&self, queue: &[String]) -> Result<WaveSession, WaveApiError> {
+        self.create_with_seed("user:onyourwave", queue).await
+    }
+
+    async fn create_with_seed(
+        &self,
+        seed: &str,
+        queue: &[String],
+    ) -> Result<WaveSession, WaveApiError> {
         let response = self
             .post(
                 "/rotor/session/new",
                 json!({
-                    "seeds": ["user:onyourwave"],
+                    "seeds": [seed],
                     "includeTracksInResponse": true,
+                    "includeWaveModel": true,
+                    "interactive": true,
                     "queue": queue,
                 }),
             )
@@ -139,13 +152,22 @@ impl WaveSessionApi {
         session_id: &str,
         queue: &[String],
     ) -> Result<WaveBatch, WaveApiError> {
+        self.next_with_feedback(session_id, queue, &[]).await
+    }
+
+    async fn next_with_feedback(
+        &self,
+        session_id: &str,
+        queue: &[String],
+        feedbacks: &[Value],
+    ) -> Result<WaveBatch, WaveApiError> {
         let path = format!("/rotor/session/{}/tracks", encode_path_segment(session_id));
         let response = self
             .post(
                 &path,
                 json!({
                     "queue": queue,
-                    "feedbacks": [],
+                    "feedbacks": feedbacks,
                 }),
             )
             .await?;
@@ -165,21 +187,7 @@ impl WaveSessionApi {
         session_id: &str,
         event: &WaveFeedback,
     ) -> Result<(), WaveApiError> {
-        let (event_type, track_id, seconds, batch_id) = feedback_parts(event);
-        let mut event = json!({
-            "type": event_type,
-            "timestamp": iso_timestamp_now(),
-        });
-        if let Some(track_id) = track_id {
-            event["trackId"] = json!(track_id);
-        }
-        if let Some(seconds) = seconds {
-            event["totalPlayedSeconds"] = json!(seconds.max(0.0));
-        }
-        let mut body = json!({"event": event});
-        if let Some(batch_id) = batch_id {
-            body["batchId"] = json!(batch_id);
-        }
+        let body = feedback_body(event);
         let path = format!(
             "/rotor/session/{}/feedback",
             encode_path_segment(session_id)
@@ -231,7 +239,10 @@ impl WaveSessionApi {
             .post(url)
             .header(AUTHORIZATION, authorization)
             .header("X-Yandex-Music-Client", MUSIC_CLIENT)
-            .header("User-Agent", "term-player/0.3.0")
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Origin", "https://music.yandex.ru")
+            .header("Referer", "https://music.yandex.ru/")
+            .header("Accept", "*/*")
             .header("Accept-Language", "ru")
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
@@ -259,6 +270,9 @@ pub struct WaveSessionController {
     session_id: Option<String>,
     batch_id: Option<String>,
     played: PlayedTrackQueue,
+    pending_feedback: Vec<Value>,
+    sequence: Vec<String>,
+    current_track: Option<String>,
 }
 
 impl WaveSessionController {
@@ -268,6 +282,9 @@ impl WaveSessionController {
             session_id: None,
             batch_id: None,
             played: PlayedTrackQueue::default(),
+            pending_feedback: Vec::new(),
+            sequence: Vec::new(),
+            current_track: None,
         }
     }
 
@@ -283,9 +300,16 @@ impl WaveSessionController {
         let Some(session_id) = self.session_id.clone() else {
             return self.create().await;
         };
-        match self.api.next(&session_id, self.played.ids()).await {
+        let queue = self.radio_queue();
+        match self
+            .api
+            .next_with_feedback(&session_id, &queue, &self.pending_feedback)
+            .await
+        {
             Ok(batch) => {
+                self.pending_feedback.clear();
                 self.batch_id = batch.batch_id.clone();
+                self.remember_batch(&batch);
                 Ok(batch)
             }
             Err(WaveApiError::UnknownSession) => self.create().await,
@@ -295,12 +319,23 @@ impl WaveSessionController {
 
     /// Start a fresh recommendation session while keeping the exclusion history.
     pub async fn shake(&mut self) -> Result<WaveBatch, WaveApiError> {
-        self.session_id = None;
-        self.batch_id = None;
-        self.create().await
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seed = format!("diversity:reshuffle_{millis}");
+        let session = self
+            .api
+            .create_with_seed(&seed, &self.radio_queue())
+            .await?;
+        self.session_id = Some(session.id);
+        self.batch_id = session.batch.batch_id.clone();
+        self.pending_feedback.clear();
+        self.replace_sequence(&session.batch);
+        Ok(session.batch)
     }
 
-    pub async fn feedback(&self, event: &WaveFeedback) -> Result<(), WaveApiError> {
+    pub async fn feedback(&mut self, event: &WaveFeedback) -> Result<(), WaveApiError> {
         let session_id = self
             .session_id
             .as_deref()
@@ -312,10 +347,54 @@ impl WaveSessionController {
         if batch_id.is_none() {
             *batch_id = self.batch_id.clone();
         }
-        self.api.feedback(session_id, &event).await
+        let body = feedback_body(&event);
+        let path = format!(
+            "/rotor/session/{}/feedback",
+            encode_path_segment(session_id)
+        );
+        match self.api.post(&path, body.clone()).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if self.pending_feedback.len() < 200 {
+                    self.pending_feedback.push(body);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    // Rotor receives the current track and the next known track, in playback order.
+    fn radio_queue(&self) -> Vec<String> {
+        let Some(current) = self.current_track.as_deref() else {
+            return Vec::new();
+        };
+        let Some(index) = self.sequence.iter().position(|id| id == current) else {
+            return vec![current.to_owned()];
+        };
+        self.sequence[index..].iter().take(2).cloned().collect()
+    }
+
+    fn remember_batch(&mut self, batch: &WaveBatch) {
+        for track in &batch.tracks {
+            if !self.sequence.contains(&track.id) {
+                self.sequence.push(track.id.clone());
+            }
+        }
+    }
+
+    fn replace_sequence(&mut self, batch: &WaveBatch) {
+        self.sequence = self.current_track.iter().cloned().collect();
+        self.remember_batch(batch);
     }
 
     pub fn note_track_started(&mut self, track_id: &str) -> bool {
+        self.current_track = Some(track_id.to_owned());
+        if let Some(index) = self.sequence.iter().position(|id| id == track_id) {
+            self.sequence.drain(..index);
+        } else {
+            self.sequence.clear();
+            self.sequence.push(track_id.to_owned());
+        }
         self.played.insert(track_id)
     }
 
@@ -333,6 +412,9 @@ impl WaveSessionController {
         self.session_id = None;
         self.batch_id = None;
         self.played.clear();
+        self.pending_feedback.clear();
+        self.sequence.clear();
+        self.current_track = None;
     }
 
     #[cfg(test)]
@@ -341,9 +423,11 @@ impl WaveSessionController {
     }
 
     async fn create(&mut self) -> Result<WaveBatch, WaveApiError> {
-        let session = self.api.create(self.played.ids()).await?;
+        let session = self.api.create(&self.radio_queue()).await?;
         self.session_id = Some(session.id);
         self.batch_id = session.batch.batch_id.clone();
+        self.pending_feedback.clear();
+        self.replace_sequence(&session.batch);
         Ok(session.batch)
     }
 }
@@ -414,6 +498,22 @@ fn parse_batch(result: &Value) -> Result<WaveBatch, WaveApiError> {
         tracks,
         batch_id: Some(batch_id),
     })
+}
+
+fn feedback_body(event: &WaveFeedback) -> Value {
+    let (event_type, track_id, seconds, batch_id) = feedback_parts(event);
+    let mut payload = json!({"type": event_type, "timestamp": iso_timestamp_now()});
+    if let Some(track_id) = track_id {
+        payload["trackId"] = json!(track_id);
+    }
+    if let Some(seconds) = seconds {
+        payload["totalPlayedSeconds"] = json!(seconds.max(0.0));
+    }
+    let mut body = json!({"event": payload, "from": WEB_WAVE_FROM});
+    if let Some(batch_id) = batch_id {
+        body["batchId"] = json!(batch_id);
+    }
+    body
 }
 
 fn feedback_parts(event: &WaveFeedback) -> (&'static str, Option<&str>, Option<f64>, Option<&str>) {
@@ -622,10 +722,16 @@ mod tests {
             request
                 .headers
                 .to_ascii_lowercase()
-                .contains("x-yandex-music-client: yandexmusicandroid/24023621")
+                .contains("x-yandex-music-client: yandexmusicwebnext/1.0.0")
         );
+        let headers = request.headers.to_ascii_lowercase();
+        assert!(headers.contains("origin: https://music.yandex.ru"));
+        assert!(headers.contains("referer: https://music.yandex.ru/"));
+        assert!(headers.contains("firefox/162.0"));
         assert_eq!(request.body["seeds"], json!(["user:onyourwave"]));
         assert_eq!(request.body["includeTracksInResponse"], true);
+        assert_eq!(request.body["includeWaveModel"], true);
+        assert_eq!(request.body["interactive"], true);
         assert_eq!(request.body["queue"], json!(["41:7"]));
         assert_eq!(session.id, "session-a");
         assert_eq!(session.batch.batch_id.as_deref(), Some("batch-a"));
@@ -677,6 +783,10 @@ mod tests {
                 .starts_with("POST /rotor/session/session-a/feedback ")
         );
         assert_eq!(request.body["event"]["type"], "trackStarted");
+        assert_eq!(
+            request.body["from"],
+            "web-wave_landing_screen-radio-wheel-default"
+        );
         assert_eq!(request.body["event"]["trackId"], "42:9");
         assert!(
             request.body["event"]["timestamp"]
@@ -809,6 +919,53 @@ mod tests {
                 .starts_with("POST /rotor/session/session-a/tracks ")
         );
         assert_eq!(requests[1].body["queue"], json!(["42:9"]));
+    }
+
+    #[test]
+    fn queue_contains_current_and_next_in_playback_order() {
+        let mut controller = WaveSessionController::new("http://127.0.0.1:1", "token");
+        controller.sequence = vec!["a".into(), "b".into(), "c".into()];
+        assert!(controller.radio_queue().is_empty());
+        controller.note_track_started("a");
+        assert_eq!(controller.radio_queue(), ["a", "b"]);
+        controller.note_track_started("b");
+        assert_eq!(controller.radio_queue(), ["b", "c"]);
+        controller.note_track_started("c");
+        assert_eq!(controller.radio_queue(), ["c"]);
+    }
+
+    #[test]
+    fn shake_uses_reshuffle_seed_and_keeps_history() {
+        let (base, captured) = mock_server(session_response());
+        let mut controller = WaveSessionController::new(&base, "token");
+        controller.note_track_started("42:9");
+        run(controller.shake()).unwrap();
+        let request = captured.recv().unwrap();
+        assert!(
+            request.body["seeds"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("diversity:reshuffle_")
+        );
+        assert_eq!(request.body["queue"], json!(["42:9"]));
+        assert_eq!(request.body["interactive"], true);
+    }
+
+    #[test]
+    fn next_retries_pending_feedback() {
+        let (base, captured) = mock_server(session_response());
+        let mut controller = WaveSessionController::new(&base, "token");
+        controller.set_session_id("session-a");
+        let body = super::feedback_body(&WaveFeedback::Skip {
+            track_id: "42:9".into(),
+            seconds: 5.4,
+            batch_id: Some("batch-a".into()),
+        });
+        controller.pending_feedback.push(body.clone());
+        run(controller.next()).unwrap();
+        let request = captured.recv().unwrap();
+        assert_eq!(request.body["feedbacks"], json!([body]));
+        assert!(controller.pending_feedback.is_empty());
     }
 
     #[test]
