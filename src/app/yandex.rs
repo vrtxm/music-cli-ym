@@ -852,9 +852,28 @@ impl App {
     fn handle_yandex_resolved(
         &mut self,
         request_id: RequestId,
-        _generation: u64,
+        response_generation: u64,
         stream: Result<YandexStream, String>,
     ) {
+        if let Some((id, entry_id, generation)) = self.transport.yandex_prefetch
+            && id == request_id
+        {
+            self.transport.yandex_prefetch = None;
+            if generation == self.yandex.generation
+                && response_generation == generation
+                && self
+                    .queue
+                    .next(self.config.repeat, true)
+                    .and_then(|pos| self.queue.entry(pos))
+                    .map(|entry| entry.id)
+                    == Some(entry_id)
+                && let Ok(stream) = stream
+            {
+                self.transport.yandex_prefetched =
+                    Some((entry_id, stream, std::time::Instant::now()));
+            }
+            return;
+        }
         let Some((pending_id, entry_id, intent)) = self.transport.yandex_resolving else {
             return;
         };
@@ -879,7 +898,7 @@ impl App {
         }
     }
 
-    fn open_yandex_resolved(
+    pub(super) fn open_yandex_resolved(
         &mut self,
         entry: &crate::core::queue::QueueEntry,
         stream: YandexStream,

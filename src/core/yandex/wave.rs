@@ -107,7 +107,10 @@ pub struct WaveSessionApi {
 impl WaveSessionApi {
     pub fn new(api_base: &str, oauth_token: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             api_base: api_base.trim_end_matches('/').to_owned(),
             oauth_token: oauth_token.to_owned(),
         }
@@ -234,21 +237,43 @@ impl WaveSessionApi {
             .map_err(|_| WaveApiError::InvalidResponse("Некорректный OAuth токен"))?;
         authorization.set_sensitive(true);
         let url = format!("{}{path}", self.api_base);
-        let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, authorization)
-            .header("X-Yandex-Music-Client", MUSIC_CLIENT)
-            .header("User-Agent", WEB_USER_AGENT)
-            .header("Origin", "https://music.yandex.ru")
-            .header("Referer", "https://music.yandex.ru/")
-            .header("Accept", "*/*")
-            .header("Accept-Language", "ru")
-            .header(CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| WaveApiError::Request("Ошибка запроса radio session".into()))?;
+        let mut response = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(300 * (1 << (attempt - 1))))
+                    .await;
+            }
+            let result = self
+                .http
+                .post(&url)
+                .header(AUTHORIZATION, authorization.clone())
+                .header("X-Yandex-Music-Client", MUSIC_CLIENT)
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("Origin", "https://music.yandex.ru")
+                .header("Referer", "https://music.yandex.ru/")
+                .header("Accept", "*/*")
+                .header("Accept-Language", "ru")
+                .header(CONTENT_TYPE, "application/json")
+                .json(&body)
+                .send()
+                .await;
+            match result {
+                Ok(reply)
+                    if (reply.status().is_server_error() || reply.status().as_u16() == 429)
+                        && attempt < 2 =>
+                {
+                    continue;
+                }
+                Ok(reply) => {
+                    response = Some(reply);
+                    break;
+                }
+                Err(_) if attempt < 2 => continue,
+                Err(_) => break,
+            }
+        }
+        let response =
+            response.ok_or_else(|| WaveApiError::Request("Ошибка запроса radio session".into()))?;
         let status = response.status();
         let value = response.json::<Value>().await.map_err(|_| {
             WaveApiError::Request("Яндекс вернул некорректный ответ radio session".into())

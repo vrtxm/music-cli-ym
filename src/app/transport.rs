@@ -27,6 +27,12 @@ pub(super) struct Transport {
     retried: bool,
     pending_seek: Option<RequestId>,
     pub(super) yandex_resolving: Option<(RequestId, QueueEntryId, OpenIntent)>,
+    pub(super) yandex_prefetch: Option<(RequestId, QueueEntryId, u64)>,
+    pub(super) yandex_prefetched: Option<(
+        QueueEntryId,
+        crate::core::yandex::api::YandexStream,
+        Instant,
+    )>,
 }
 
 impl App {
@@ -114,6 +120,7 @@ impl App {
     }
 
     fn open_current(&mut self, prepared: Option<ResolvedSource>) {
+        let yandex_prefetched = self.transport.yandex_prefetched.take();
         self.transport = Transport::default();
         let Some(entry) = self.queue.current().cloned() else {
             return;
@@ -143,6 +150,14 @@ impl App {
                 }
             }
             QueueSource::Yandex(track) => {
+                if let Some((id, stream, time)) = yandex_prefetched
+                    && id == entry.id
+                    && time.elapsed() < PREFETCH_TTL
+                {
+                    self.open_yandex_resolved(&entry, stream, intent);
+                    self.prefetch_mix();
+                    return;
+                }
                 let request_id = self.alloc_req();
                 self.transport.yandex_resolving = Some((request_id, entry.id, intent));
                 if !self
@@ -434,6 +449,41 @@ impl App {
                 let transition = next.and_then(|pos| self.queue.transition(pos, token));
                 self.transport.primed = transition;
                 self.send_prime(playable, transition);
+            }
+            Some(QueueEntry {
+                id,
+                source: QueueSource::Yandex(track),
+                ..
+            }) => {
+                if self
+                    .transport
+                    .yandex_prefetch
+                    .is_some_and(|(_, entry, generation)| {
+                        entry == id && generation == self.yandex.generation
+                    })
+                    || self
+                        .transport
+                        .yandex_prefetched
+                        .as_ref()
+                        .is_some_and(|(entry, _, time)| {
+                            *entry == id && time.elapsed() < PREFETCH_TTL
+                        })
+                {
+                    return;
+                }
+                let request_id = self.alloc_req();
+                let generation = self.yandex.generation;
+                if self
+                    .yandex
+                    .send(crate::core::yandex::worker::YandexCommand::Prefetch {
+                        request_id,
+                        generation,
+                        track,
+                        quality: self.yandex.quality,
+                    })
+                {
+                    self.transport.yandex_prefetch = Some((request_id, id, generation));
+                }
             }
             Some(QueueEntry {
                 id,

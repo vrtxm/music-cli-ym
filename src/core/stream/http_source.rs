@@ -1,12 +1,35 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
 const PAGE_SIZE: usize = 256 * 1024;
 const MAX_CACHED_PAGES: usize = 96;
 pub const EXPIRED_URL: &str = "Срок действия ссылки на аудио истёк";
+
+// Keep only the first range of a few prefetched streams, for a short time.
+type PrefixCache = Mutex<VecDeque<(String, Instant, u64, Vec<u8>)>>;
+static PREFIXES: OnceLock<PrefixCache> = OnceLock::new();
+
+pub fn prefetch_http_prefix(url: &str) -> io::Result<()> {
+    let source = RangeMediaSource::open(url.to_owned(), Vec::new())?;
+    if source.sequential.is_some() {
+        return Ok(());
+    }
+    if let (Some(total), Some(page)) = (source.total_len, source.cache.get(&0)) {
+        let cache = PREFIXES.get_or_init(Default::default);
+        let mut cache = cache
+            .lock()
+            .map_err(|_| io::Error::other("Буфер недоступен"))?;
+        cache.retain(|(key, time, _, _)| key != url && time.elapsed() < Duration::from_secs(120));
+        if cache.len() >= 4 {
+            cache.pop_front();
+        }
+        cache.push_back((url.to_owned(), Instant::now(), total, page.clone()));
+    }
+    Ok(())
+}
 
 pub struct RangeMediaSource {
     agent: ureq::Agent,
@@ -37,6 +60,18 @@ impl RangeMediaSource {
             cache: HashMap::new(),
             lru: VecDeque::new(),
         };
+        if source.headers.is_empty()
+            && let Some(cache) = PREFIXES.get()
+            && let Ok(mut cache) = cache.lock()
+            && let Some(index) = cache.iter().position(|(key, time, _, _)| {
+                key == &source.url && time.elapsed() < Duration::from_secs(120)
+            })
+            && let Some((_, _, total, page)) = cache.remove(index)
+        {
+            source.total_len = Some(total);
+            source.insert_page(0, page);
+            return Ok(source);
+        }
         let end = PAGE_SIZE as u64 - 1;
         let mut response = source.request(0, end)?;
         if response.status().as_u16() == 200 {
@@ -55,22 +90,35 @@ impl RangeMediaSource {
     }
 
     fn request(&self, start: u64, end: u64) -> io::Result<ureq::http::Response<ureq::Body>> {
-        let mut req = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", &format!("bytes={start}-{end}"));
-        for (key, value) in &self.headers {
-            if !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range") {
-                req = req.header(key.as_str(), value.as_str());
+        for attempt in 0..3 {
+            let mut req = self
+                .agent
+                .get(&self.url)
+                .header("Accept-Encoding", "identity")
+                .header("Range", &format!("bytes={start}-{end}"));
+            for (key, value) in &self.headers {
+                if !key.eq_ignore_ascii_case("accept-encoding")
+                    && !key.eq_ignore_ascii_case("range")
+                {
+                    req = req.header(key.as_str(), value.as_str());
+                }
+            }
+            match req.call() {
+                Ok(response) => return Ok(response),
+                Err(ureq::Error::StatusCode(403 | 410)) => {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL));
+                }
+                Err(error) => {
+                    let transient = matches!(error, ureq::Error::StatusCode(429 | 500..=599))
+                        || !matches!(error, ureq::Error::StatusCode(_));
+                    if !transient || attempt == 2 {
+                        return Err(io::Error::other(format!("Ошибка HTTP-потока: {error}")));
+                    }
+                    std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                }
             }
         }
-        req.call().map_err(|error| match error {
-            ureq::Error::StatusCode(403 | 410) => {
-                io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
-            }
-            _ => io::Error::other(format!("Ошибка HTTP-потока: {error}")),
-        })
+        unreachable!()
     }
 
     fn insert_page(&mut self, index: u64, data: Vec<u8>) {
@@ -93,9 +141,24 @@ impl RangeMediaSource {
         } else {
             let start = index * PAGE_SIZE as u64;
             let end = start.saturating_add(PAGE_SIZE as u64 - 1);
-            let mut response = self.request(start, end.min(self.total_len.unwrap() - 1))?;
-            let (_, data) = read_range(&mut response, start, end, self.total_len)?;
-            self.insert_page(index, data);
+            let mut data = None;
+            for attempt in 0..3 {
+                let mut response = self.request(start, end.min(self.total_len.unwrap() - 1))?;
+                match read_range(&mut response, start, end, self.total_len) {
+                    Ok((_, bytes)) => {
+                        data = Some(bytes);
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && attempt < 2 => {
+                        std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            self.insert_page(
+                index,
+                data.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?,
+            );
         }
         Ok(&self.cache[&index])
     }
@@ -141,7 +204,10 @@ fn read_range(
         .take(length + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != length {
-        return Err(invalid());
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "HTTP-поток оборвался",
+        ));
     }
     Ok((total, bytes))
 }
@@ -299,6 +365,42 @@ pub(crate) mod tests {
             &format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len()),
             &data[start..=end],
         )
+    }
+
+    #[test]
+    fn prefetched_prefix_is_reused_on_open() {
+        let server = Server::start(|_| {
+            response(
+                "206 Partial Content",
+                "Content-Range: bytes 0-3/4\r\n",
+                b"abcd",
+            )
+        });
+        prefetch_http_prefix(&server.url).unwrap();
+        let mut source = RangeMediaSource::open(server.url.clone(), vec![]).unwrap();
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcd");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn transient_http_status_is_retried() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let server = Server::start(move |_| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                response("503 Service Unavailable", "", b"")
+            } else {
+                response(
+                    "206 Partial Content",
+                    "Content-Range: bytes 0-3/4\r\n",
+                    b"abcd",
+                )
+            }
+        });
+        let source = RangeMediaSource::open(server.url.clone(), vec![]).unwrap();
+        assert_eq!(source.total_len, Some(4));
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]

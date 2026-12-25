@@ -38,6 +38,12 @@ pub enum YandexCommand {
         track: YandexTrack,
         quality: YandexQuality,
     },
+    Prefetch {
+        request_id: RequestId,
+        generation: u64,
+        track: YandexTrack,
+        quality: YandexQuality,
+    },
     Lyrics {
         track_id: crate::core::types::TrackId,
         provider_id: String,
@@ -294,6 +300,40 @@ fn handle_command(
                 generation,
                 stream,
             });
+        }
+        YandexCommand::Prefetch {
+            request_id,
+            generation,
+            track,
+            quality,
+        } => {
+            if let Some(active) = client.as_ref().cloned() {
+                let events = events.clone();
+                std::thread::spawn(move || {
+                    let stream = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| "Не удалось запустить предзагрузку".to_owned())
+                        .and_then(|runtime| {
+                            runtime.block_on(resolve_playable_track(&active, track, quality))
+                        });
+                    if let Ok(ref resolved) = stream {
+                        let _ =
+                            crate::core::stream::http_source::prefetch_http_prefix(&resolved.url);
+                    }
+                    let _ = events.send(YandexEvent::Resolved {
+                        request_id,
+                        generation,
+                        stream,
+                    });
+                });
+            } else {
+                let _ = events.send(YandexEvent::Resolved {
+                    request_id,
+                    generation,
+                    stream: Err("Подключи аккаунт Яндекс Музыки".into()),
+                });
+            }
         }
         YandexCommand::Lyrics {
             track_id,

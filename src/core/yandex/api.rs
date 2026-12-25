@@ -57,25 +57,37 @@ pub async fn resolve_playable_track(
     if !track.available {
         return Err("Этот трек недоступен для текущего аккаунта".into());
     }
-    let variants = client
-        .track_download_info(&track.id)
-        .await
-        .map_err(|_| "Не удалось получить доступные качества трека".to_owned())?;
-    let variant = select_playable_lossy_variant(&variants, quality).ok_or_else(|| {
-        "Сервис не вернул доступный незашифрованный аудиопоток для аккаунта".to_owned()
-    })?;
-    let url = variant
-        .direct_link(client.transport())
-        .await
-        .map_err(|_| "Не удалось обновить ссылку на аудио".to_owned())?;
-    let codec = variant.codec.clone().unwrap_or_else(|| "mp3".into());
+    let mut last_error = String::new();
+    let mut result = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * (1 << (attempt - 1)))).await;
+        }
+        let variants = match client.track_download_info(&track.id).await {
+            Ok(variants) => variants,
+            Err(_) => {
+                last_error = "Не удалось получить доступные качества трека".into();
+                continue;
+            }
+        };
+        let variant = select_playable_lossy_variant(&variants, quality).ok_or_else(|| {
+            "Сервис не вернул доступный незашифрованный аудиопоток для аккаунта".to_owned()
+        })?;
+        match variant.direct_link(client.transport()).await {
+            Ok(url) => {
+                result = Some((url, variant.codec.clone(), variant.bitrate_in_kbps));
+                break;
+            }
+            Err(_) => last_error = "Не удалось обновить ссылку на аудио".into(),
+        }
+    }
+    let (url, codec, bitrate) = result.ok_or(last_error)?;
+    let codec = codec.unwrap_or_else(|| "mp3".into());
     Ok(YandexStream {
         track,
         url,
         codec,
-        bitrate_kbps: variant
-            .bitrate_in_kbps
-            .and_then(|rate| u32::try_from(rate).ok()),
+        bitrate_kbps: bitrate.and_then(|rate| u32::try_from(rate).ok()),
     })
 }
 
